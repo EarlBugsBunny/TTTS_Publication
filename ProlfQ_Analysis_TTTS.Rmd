@@ -1,0 +1,1222 @@
+---
+title: "Fetal Membrane TTTS study"
+author: "Lukas Moser"
+date: "2024-02-23"
+output: html_document
+---
+
+##Setting up and reading the data
+
+### Used packages
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  message = FALSE,
+  warning = FALSE
+)
+
+
+
+#before starting run Session => Set Working Directory
+library(rlang)
+library(prolfqua)
+library(prolfquapp)
+library(ggplot2)
+library(openxlsx)
+```
+
+###Read DIANN file
+
+```{r read diann file}
+path = "."
+diann.path <- grep("report\\.tsv$|diann-output\\.tsv", dir(path = path, recursive = TRUE), value = TRUE)
+fasta.files <- grep("*.fasta$", dir(path = path, recursive = TRUE), value = TRUE)
+
+if (any(grepl("database[0-9]*.fasta$", fasta.files))) {
+  fasta.files <- grep("database[0-9]*.fasta$", fasta.files, value = TRUE)
+}
+
+if (length(fasta.files) == 0) {
+  logger::log_error("No fasta file found!")
+  stop()
+}
+
+peptide <- read_DIANN_output(
+  diann.path = diann.path,
+  fasta.file = fasta.files,
+  nrPeptides = 2,
+  Q.Value = 0.1)
+```
+
+###Read annotation file and add annotation
+
+```{r annotation df}
+dsf <- "dataset.csv"
+annot <- read.csv(dsf)
+annot <- data.frame(lapply(annot, as.character))
+
+annot <- annot |> dplyr::mutate(
+  raw.file = gsub("^x|.d.zip$|.raw$","",
+                  (basename(annot$Relative.Path))
+  )
+)
+annot$Subject <- as.numeric(sub("^(\\d+)_.*", "\\1", annot$Name))
+annot$Location <- sub("^\\d+_(.*)", "\\1", annot$Name)
+annot$Tissue <- annot$Grouping.Var
+
+
+annot$Location <- gsub("HC", "T", annot$Location)
+annot$Location <- gsub("HA", "T", annot$Location)
+annot$Location <- gsub("C", "", annot$Location)
+annot$Location <- gsub("A", "", annot$Location)
+annot$Location <- gsub("1", "Control1", annot$Location)
+annot$Location <- gsub("2", "Control2", annot$Location)
+annot$Location <- gsub("3", "Control3", annot$Location)
+annot$Location <- gsub("4", "Control4", annot$Location)
+annot$Location <- gsub("T", "Hole", annot$Location)
+
+
+
+#GRP2 <- prolfquapp::dataset_extract_contrasts(annot, GRP2) # Extracts the contrast (CONTROL always what it should check for first, Subject column to add for the Patients)
+#Not sure how to add an additional one (check it again in the vignette)
+
+annot$raw.file[ !annot$raw.file %in% sort(unique(peptide$raw.file)) ]
+#nr <- sum(annot$raw.file %in% sort(unique(peptide$raw.file))) # just to check if all file are annotated (contain control etc)
+
+#logger::log_info("nr : ", nr, " files annotated")
+annot$Relative.Path <- NULL
+peptide <- dplyr::inner_join(annot, peptide, by = "raw.file")
+```
+
+###Set up LFQ File
+
+```{r lfq setup}
+atable <- prolfqua::AnalysisTableAnnotation$new()
+atable$fileName = "Name"
+atable$hierarchy[["protein_Id"]] <- c("Protein.Group")
+atable$hierarchy[["peptide_Id"]] <- c("Stripped.Sequence")
+atable$set_response("Peptide.Quantity")
+#atable$set_response("PG.Quantity")
+atable$hierarchyDepth <- 1
+atable$factorDepth <- 3
+atable$factors[["TissueType"]] <- "Tissue"
+atable$factors[["Location"]] <- "Location"
+atable$factors[["Donor"]] <- "Subject"
+atable$factorDepth <- 3
+#atable$factorDepth <- 1
+
+
+
+# Preprocess data - aggregate proteins.
+config <- prolfqua::AnalysisConfiguration$new(atable)
+adata <- prolfqua::setup_analysis(peptide, config)
+lfqdata <- prolfqua::LFQData$new(adata, config)
+lfqdata$remove_small_intensities()
+
+#lfqdata$factors()
+```
+
+## Overview samples
+
+```{r}
+combination_counts <- table(annot$Location, annot$Tissue)
+combination_counts <- table(annot$Tissue, annot$Location)
+combination_counts_df <- as.data.frame.matrix(combination_counts)
+print(combination_counts_df)
+```
+
+##Normalize Data and get Protein quantity from peptides
+
+```{r}
+lt <- lfqdata$get_Transformer()
+transformed <- lt$log2()$robscale()$lfq
+transformed$rename_response("log_peptide_abundance")
+agr <- transformed$get_Aggregator()
+lfqpro <-agr$medpolish()
+lfqpro$rename_response("normalized_protein_abundance")
+```
+
+```{r}
+corresponding_names_list <- peptide$fasta.header[match(lfqpro$data$protein_Id, peptide$Protein.Group)]
+lfqpro$data$FastaHeader <- corresponding_names_list
+corresponding_names_list <- peptide$fasta.id[match(lfqpro$data$protein_Id, peptide$Protein.Group)]
+lfqpro$data$Fastaid <- corresponding_names_list
+```
+
+```{r}
+## Plot change after normalization etc
+lfqplotter <- lfqdata$get_Plotter()
+panelA <- lfqplotter$intensity_distribution_density(legend = FALSE) + ggplot2::labs(tag = "A") +
+  ggplot2::ggtitle("Raw peptide intensity")
+lfqplotter <- transformed$get_Plotter()
+panelB <- lfqplotter$intensity_distribution_density(legend = FALSE) + ggplot2::labs(tag = "B") +
+  ggplot2::ggtitle("Normalized peptide intensity (robscale)")
+lfqplotter <- lfqpro$get_Plotter()
+panelC <- lfqplotter$intensity_distribution_density(legend = FALSE) + ggplot2::labs(tag = "C") +
+  ggplot2::ggtitle("Estimated protein intensity (medpolish)")
+ggpubr::ggarrange(panelA, panelB, panelC)
+```
+
+## OVerall CLustering
+
+```{r}
+#' heatmap of intensities - columns are samples, rows are proteins or peptides.
+    #'
+    #' The abundances of each protein (row) are z-scored.
+    #' Afterward, the mean abundance for each protein is zero,
+    #' and the standard variation is one.
+    #' z-scoring allows to compare (cluster) the proteins according
+    #' to the difference in the expression in the samples.
+    #' Without the z-scoring, the proteins would group according
+    #' to their abundance, e.g., high abundant proteins would be one cluster.
+    #'
+    #' @param na_fraction max fraction of NA's per row
+    #' @param rownames show rownames (default FALSE - do not show.)
+    #' 
+lfqpro_plotter <- lfqpro$get_Plotter()
+p <- lfqpro_plotter$heatmap() 
+corresponding_names_list <- annot$Name[match(p$tree_col$labels, annot$raw.file)]
+p$tree_col$labels <- corresponding_names_list
+ggpubr::ggarrange(p$gtable)
+
+
+```
+
+```{r}
+lfqpro_plotter <- lfqpro$get_Plotter()
+p <- lfqpro_plotter$heatmap_cor() 
+ggpubr::ggarrange(p$gtable)
+
+```
+
+```{r}
+lfqpro_plotter <- lfqpro$get_Plotter()
+p <- lfqpro_plotter$pca(add_txt = FALSE)
+p
+
+```
+
+## Setting up the linear model
+
+```{r}
+lmodel <- paste(lfqpro$response()," ~ TissueType * Location + Donor")
+modelFunction <- prolfqua::strategy_lm(lmodel, model_name = "lm")
+models <- prolfqua::build_model(lfqpro, modelFunction)
+```
+
+Now, we can visualize the effect of our factors that are specified in the model. This indicates in an elegant way what factors are the most important ones. Donor could additionally have a bigger influecnce because for example donor 4 only has Fullmmembrane
+
+```{r}
+models$anova_histogram()$plot
+```
+```{r}
+library(openxlsx)
+test <- models$anova_histogram()
+test2 <- test$plot$data
+write.xlsx(test2, file = "anova_model_histogram.xlsx")
+
+```
+As we can see the Location does not work at all. It might be that the loaction just do not differ to much from each other (specially the controls) =\> I will just continue with the C3 and H in the hope it might be a little better. We can also see that the unwanted condition Donor adds a lot of the variation.
+
+##Amnion Hole vs Amnion Controls
+
+```{r}
+#data <- lfqpro$data
+#lfqpro_subset <- lfqpro$get_copy()
+#subset_data <- subset(data, TissueType == "Amnion" & (Location == "Control3" | Location == "Hole"))
+#lfqpro_subset$data <- subset_data
+
+data <- lfqdata$data
+lfqdata_subset <- lfqdata$get_copy()
+#subset_data <- subset(data, TissueType == "Amnion" & (Location == "Control2" | Location == "Hole"))
+subset_data <- subset(data, TissueType == "Amnion")
+lfqdata_subset$data <- subset_data
+```
+
+```{r}
+lt <- lfqdata_subset$get_Transformer()
+transformed_subset <- lt$log2()$robscale()$lfq
+transformed_subset$rename_response("log_peptide_abundance")
+agr <- transformed_subset$get_Aggregator()
+lfqpro_subset <-agr$medpolish()
+lfqpro_subset$rename_response("normalized_protein_abundance")
+```
+
+```{r}
+## Plot change after normalization etc
+lfqplotter <- lfqdata_subset$get_Plotter()
+panelA <- lfqplotter$intensity_distribution_density(legend = FALSE) + ggplot2::labs(tag = "A") +
+  ggplot2::ggtitle("Raw peptide intensity")
+lfqplotter <- transformed_subset$get_Plotter()
+panelB <- lfqplotter$intensity_distribution_density(legend = FALSE) + ggplot2::labs(tag = "B") +
+  ggplot2::ggtitle("Normalized peptide intensity (robscale)")
+lfqplotter <- lfqpro_subset$get_Plotter()
+panelC <- lfqplotter$intensity_distribution_density(legend = FALSE) + ggplot2::labs(tag = "C") +
+  ggplot2::ggtitle("Estimated protein intensity (medpolish)")
+ggpubr::ggarrange(panelA, panelB, panelC)
+```
+
+```{r annotation, eval=TRUE}
+knitr::kable(lfqpro_subset$factors(), caption = "LC-MS samples annotation table. The content of the sampleName column is used as a short form to plot labels. The group to which a sample is assigned to is shown in the column group.")
+```
+
+```{r nrPerSample, fig.cap="Number of identified proteins across samples.", fig.with=10, fig.height=7}
+sum <- lfqpro_subset$get_Summariser()
+sum$plot_hierarchy_counts_sample()
+
+```
+
+```{r countProtWithNAs}
+res <- lfqpro_subset$to_wide(as.matrix = TRUE)$data
+res[!is.na(res)] <- 0
+res[is.na(res)] <- 1
+allrows <- nrow(res)
+res <- res[apply(res,1, sum) > 0, , drop = FALSE]
+allNas <- nrow(res)
+```
+
+```{r prepHeatmap}
+pl <- lfqpro_subset$get_Plotter()
+nah <- pl$NA_heatmap()
+ggpubr::ggarrange(nah$gtable)
+
+```
+
+```{r}
+pl <- lfqpro_subset$get_Plotter()
+nah <- pl$heatmap_cor()
+ggpubr::ggarrange(nah$gtable)
+
+```
+
+```{r vennProteins, fig.cap="(ref:vennProteins)"}
+pups <- prolfqua::UpSet_interaction_missing_stats(lfqpro_subset$data, lfqpro_subset$config, tr = 1)
+UpSetR::upset(pups$data, order.by = "freq", nsets = pups$nsets)
+
+```
+
+```{r pca, fig.cap = "(ref:pca)" , fig.width=7, fig.height=7 }
+lfqpro_subset$get_Plotter()$pca_plotly()
+```
+
+```{r}
+lmodel <- paste(lfqpro_subset$response()," ~ Location + Donor")
+modelFunction <- prolfqua::strategy_lm(lmodel, model_name = "lm")
+models <- prolfqua::build_model(lfqpro_subset, modelFunction)
+```
+
+```{r}
+models$anova_histogram()$plot
+```
+
+
+### Amnion Hole vs Control 1
+```{r}
+contrasts <- c(
+  "Amnion_Hole_vs_Amnion_C1" = "LocationHole - LocationControl1"
+)
+contr <- prolfqua::Contrasts$new(models, contrasts, modelName ="Linear_Model")
+```
+
+```{r}
+con1 <- prolfqua::ContrastsMissing$new(lfqpro, contrasts, modelName = "Imputed_Mean")
+contrasts <- prolfqua::merge_contrasts_results(prefer= contr, add = con1)
+prolfqua::ContrastsModerated$undebug("get_contrasts")
+contrasts <- contrasts$merged |> prolfqua::ContrastsModerated$new() 
+```
+
+```{r, fig.cap="Differential expression analysis results of all proteins."}
+datax <- contrasts$get_contrasts()
+
+corresponding_names_list <- peptide$fasta.header[match(datax$protein_Id, peptide$Protein.Group)]
+datax$FastaHeader <- corresponding_names_list
+corresponding_names_list <- peptide$fasta.id[match(datax$protein_Id, peptide$Protein.Group)]
+datax$Fasta_ID <- corresponding_names_list
+
+
+bb <- datax |> dplyr::select(
+  all_of(c("protein_Id",
+           "contrast",
+           "modelName",
+           "diff",
+           "FDR" ,
+           "p.value",
+           "FastaHeader")))
+bb <- crosstalk::SharedData$new(bb, ~protein_Id, group = "BB")
+
+DT::datatable(bb, filter = "bottom",
+  extensions = "Scroller",
+  style = "auto",
+  class = "compact",
+  options = list(deferRender = TRUE,
+                 scrollY = 300,
+                 scrollX = 400,
+                 scroller = TRUE) ) |>
+  DT::formatRound(columns = c('FDR', 'diff'), digits = 3)
+
+df_H_C1 <- bb$data()
+
+```
+
+```{r volcanoplot, fig.cap = "(ref:volcanoplot)", fig.width=9, fig.height=7, include = TRUE, eval = TRUE}
+
+FDR_threshold <- 0.1
+Diffthreshold <- 1
+
+palette <- c("black","orange")
+palette <- setNames(palette, c("Linear_Model_moderated", "Imputed_Mean_moderated"))  
+xd <- prolfqua::volcano_plotly( 
+  datax ,
+  proteinID = "protein_Id",
+  effect = "diff",
+  significance = "FDR",
+  contrast = "contrast",
+  color = "modelName",
+  palette = palette,
+  xintercept =  c(-Diffthreshold ,Diffthreshold),
+  yintercept = FDR_threshold,
+  title_size = 20,
+  group = "BB")
+
+xd <- lapply(xd, plotly::highlight , off = "plotly_doubleclick")
+nrow <- ceiling(length(xd) / 4)
+plotly::subplot(xd, shareX = TRUE, shareY = TRUE, nrows = nrow)
+
+```
+```{r}
+# datax$gene_name <- sub(".+\\|(.+)_HUMAN", "\\1", datax$Fasta_ID)
+# 
+# write.xlsx(datax, "amnion_hole_vs_c3.xlsx", row.names = FALSE)
+# # Assuming 'datax' is the name of your DataFrame
+# sorted_datax <- datax[datax$diff > 1 & datax$p.value < 0.05, ]
+# 
+# # Sort the resulting DataFrame by the 'diff' column
+# sorted_datax <- sorted_datax[order(sorted_datax$diff), ]
+# 
+# write.xlsx(sorted_datax, "amnion_hole_vs_c3_filtered.xlsx", row.names = FALSE)
+```
+
+### Amnion Hole vs Control 2
+```{r}
+contrasts <- c(
+  "Amnion_Hole_vs_Amnion_C2" = "LocationHole - LocationControl2"
+)
+contr <- prolfqua::Contrasts$new(models, contrasts, modelName ="Linear_Model")
+```
+
+```{r}
+con1 <- prolfqua::ContrastsMissing$new(lfqpro, contrasts, modelName = "Imputed_Mean")
+contrasts <- prolfqua::merge_contrasts_results(prefer= contr, add = con1)
+prolfqua::ContrastsModerated$undebug("get_contrasts")
+contrasts <- contrasts$merged |> prolfqua::ContrastsModerated$new() 
+```
+
+```{r, fig.cap="Differential expression analysis results of all proteins."}
+datax <- contrasts$get_contrasts()
+
+corresponding_names_list <- peptide$fasta.header[match(datax$protein_Id, peptide$Protein.Group)]
+datax$FastaHeader <- corresponding_names_list
+corresponding_names_list <- peptide$fasta.id[match(datax$protein_Id, peptide$Protein.Group)]
+datax$Fasta_ID <- corresponding_names_list
+
+
+bb <- datax |> dplyr::select(
+  all_of(c("protein_Id",
+           "contrast",
+           "modelName",
+           "diff",
+           "FDR" ,
+           "p.value",
+           "FastaHeader")))
+bb <- crosstalk::SharedData$new(bb, ~protein_Id, group = "BB")
+
+DT::datatable(bb, filter = "bottom",
+  extensions = "Scroller",
+  style = "auto",
+  class = "compact",
+  options = list(deferRender = TRUE,
+                 scrollY = 300,
+                 scrollX = 400,
+                 scroller = TRUE) ) |>
+  DT::formatRound(columns = c('FDR', 'diff'), digits = 3)
+
+df_H_C2 <- bb$data()
+```
+
+```{r, fig.cap = "(ref:volcanoplot)", fig.width=9, fig.height=7, include = TRUE, eval = TRUE}
+
+FDR_threshold <- 0.1
+Diffthreshold <- 1
+
+palette <- c("black","orange")
+palette <- setNames(palette, c("Linear_Model_moderated", "Imputed_Mean_moderated"))  
+xd <- prolfqua::volcano_plotly( 
+  datax ,
+  proteinID = "protein_Id",
+  effect = "diff",
+  significance = "FDR",
+  contrast = "contrast",
+  color = "modelName",
+  palette = palette,
+  xintercept =  c(-Diffthreshold ,Diffthreshold),
+  yintercept = FDR_threshold,
+  title_size = 20,
+  group = "BB")
+
+xd <- lapply(xd, plotly::highlight , off = "plotly_doubleclick")
+nrow <- ceiling(length(xd) / 4)
+plotly::subplot(xd, shareX = TRUE, shareY = TRUE, nrows = nrow)
+
+```
+### Amnion Hole vs Control 3
+```{r}
+contrasts <- c(
+  "Amnion_Hole_vs_Amnion_C3" = "LocationHole - LocationControl3"
+)
+contr <- prolfqua::Contrasts$new(models, contrasts, modelName ="Linear_Model")
+```
+
+```{r}
+con1 <- prolfqua::ContrastsMissing$new(lfqpro, contrasts, modelName = "Imputed_Mean")
+contrasts <- prolfqua::merge_contrasts_results(prefer= contr, add = con1)
+prolfqua::ContrastsModerated$undebug("get_contrasts")
+contrasts <- contrasts$merged |> prolfqua::ContrastsModerated$new() 
+```
+
+```{r, fig.cap="Differential expression analysis results of all proteins."}
+datax <- contrasts$get_contrasts()
+
+corresponding_names_list <- peptide$fasta.header[match(datax$protein_Id, peptide$Protein.Group)]
+datax$FastaHeader <- corresponding_names_list
+corresponding_names_list <- peptide$fasta.id[match(datax$protein_Id, peptide$Protein.Group)]
+datax$Fasta_ID <- corresponding_names_list
+
+
+bb <- datax |> dplyr::select(
+  all_of(c("protein_Id",
+           "contrast",
+           "modelName",
+           "diff",
+           "FDR" ,
+           "p.value",
+           "FastaHeader")))
+bb <- crosstalk::SharedData$new(bb, ~protein_Id, group = "BB")
+
+DT::datatable(bb, filter = "bottom",
+  extensions = "Scroller",
+  style = "auto",
+  class = "compact",
+  options = list(deferRender = TRUE,
+                 scrollY = 300,
+                 scrollX = 400,
+                 scroller = TRUE) ) |>
+  DT::formatRound(columns = c('FDR', 'diff'), digits = 3)
+
+df_H_C3 <- bb$data()
+
+```
+
+```{r , fig.cap = "(ref:volcanoplot)", fig.width=9, fig.height=7, include = TRUE, eval = TRUE}
+
+FDR_threshold <- 0.1
+Diffthreshold <- 1
+
+palette <- c("black","orange")
+palette <- setNames(palette, c("Linear_Model_moderated", "Imputed_Mean_moderated"))  
+xd <- prolfqua::volcano_plotly( 
+  datax ,
+  proteinID = "protein_Id",
+  effect = "diff",
+  significance = "FDR",
+  contrast = "contrast",
+  color = "modelName",
+  palette = palette,
+  xintercept =  c(-Diffthreshold ,Diffthreshold),
+  yintercept = FDR_threshold,
+  title_size = 20,
+  group = "BB")
+
+xd <- lapply(xd, plotly::highlight , off = "plotly_doubleclick")
+nrow <- ceiling(length(xd) / 4)
+plotly::subplot(xd, shareX = TRUE, shareY = TRUE, nrows = nrow)
+
+```
+
+### Amnion Hole vs Control 2+3
+
+```{r}
+data <- lfqdata$data
+lfqdata_subset23 <- lfqdata$get_copy()
+#subset_data <- subset(data, TissueType == "Amnion" & (Location == "Control2" | Location == "Hole"))
+subset_data <- subset(data, TissueType == "Amnion")
+subset_data$Location <- gsub("Control2", "Control_2_3", subset_data$Location)
+subset_data$Location <- gsub("Control3", "Control_2_3", subset_data$Location)
+lfqdata_subset23$data <- subset_data
+```
+
+```{r}
+lt <- lfqdata_subset23$get_Transformer()
+transformed_subset23 <- lt$log2()$robscale()$lfq
+transformed_subset23$rename_response("log_peptide_abundance")
+agr <- transformed_subset23$get_Aggregator()
+lfqpro_subset23 <-agr$medpolish()
+lfqpro_subset23$rename_response("normalized_protein_abundance")
+```
+
+```{r}
+lmodel <- paste(lfqpro_subset23$response()," ~ Location + Donor")
+modelFunction <- prolfqua::strategy_lm(lmodel, model_name = "lm")
+models <- prolfqua::build_model(lfqpro_subset23, modelFunction)
+```
+
+```{r}
+models$anova_histogram()$plot
+```
+
+
+```{r}
+contrasts <- c(
+  "Amnion_Hole_vs_Amnion_C2_and_C3" = "LocationHole - LocationControl_2_3"
+)
+contr <- prolfqua::Contrasts$new(models, contrasts, modelName ="Linear_Model")
+```
+
+```{r}
+con1 <- prolfqua::ContrastsMissing$new(lfqpro_subset23, contrasts, modelName = "Imputed_Mean")
+contrasts <- prolfqua::merge_contrasts_results(prefer= contr, add = con1)
+prolfqua::ContrastsModerated$undebug("get_contrasts")
+contrasts <- contrasts$merged |> prolfqua::ContrastsModerated$new() 
+```
+
+```{r , fig.cap="Differential expression analysis results of all proteins."}
+datax <- contrasts$get_contrasts()
+
+corresponding_names_list <- peptide$fasta.header[match(datax$protein_Id, peptide$Protein.Group)]
+datax$FastaHeader <- corresponding_names_list
+corresponding_names_list <- peptide$fasta.id[match(datax$protein_Id, peptide$Protein.Group)]
+datax$Fasta_ID <- corresponding_names_list
+
+
+bb <- datax |> dplyr::select(
+  all_of(c("protein_Id",
+           "contrast",
+           "modelName",
+           "diff",
+           "FDR" ,
+           "p.value",
+           "FastaHeader")))
+bb <- crosstalk::SharedData$new(bb, ~protein_Id, group = "BB")
+
+DT::datatable(bb, filter = "bottom",
+  extensions = "Scroller",
+  style = "auto",
+  class = "compact",
+  options = list(deferRender = TRUE,
+                 scrollY = 300,
+                 scrollX = 400,
+                 scroller = TRUE) ) |>
+  DT::formatRound(columns = c('FDR', 'diff'), digits = 3)
+
+df_H_C3_C2 <- bb$data()
+
+```
+
+```{r , fig.cap = "(ref:volcanoplot)", fig.width=9, fig.height=7, include = TRUE, eval = TRUE}
+
+FDR_threshold <- 0.1
+Diffthreshold <- 1
+
+palette <- c("black","orange")
+palette <- setNames(palette, c("Linear_Model_moderated", "Imputed_Mean_moderated"))  
+xd <- prolfqua::volcano_plotly( 
+  datax ,
+  proteinID = "protein_Id",
+  effect = "diff",
+  significance = "FDR",
+  contrast = "contrast",
+  color = "modelName",
+  palette = palette,
+  xintercept =  c(-Diffthreshold ,Diffthreshold),
+  yintercept = FDR_threshold,
+  title_size = 20,
+  group = "BB")
+
+xd <- lapply(xd, plotly::highlight , off = "plotly_doubleclick")
+nrow <- ceiling(length(xd) / 4)
+plotly::subplot(xd, shareX = TRUE, shareY = TRUE, nrows = nrow)
+
+```
+
+```{r}
+datax$gene_name <- sub(".+\\|(.+)_HUMAN", "\\1", datax$Fasta_ID)
+
+write.xlsx(datax, "amnion_hole_vs_c3_and_C2.xlsx", row.names = FALSE)
+# # Assuming 'datax' is the name of your DataFrame
+# sorted_datax <- datax[datax$diff > 1 & datax$p.value < 0.05, ]
+# 
+# # Sort the resulting DataFrame by the 'diff' column
+# sorted_datax <- sorted_datax[order(sorted_datax$diff), ]
+# 
+# write.xlsx(sorted_datax, "amnion_hole_vs_c3_filtered.xlsx", row.names = FALSE)
+```
+
+### Hole vs Control (all Controls summarized)
+
+```{r}
+# Assuming df_H_C1, df_H_C2, and df_H_C3 are your data frames
+
+# Merge data frames based on protein_Id
+merged_df <- merge(merge(df_H_C1, df_H_C2, by = "protein_Id", all = TRUE),
+                   df_H_C3, by = "protein_Id", all = TRUE)
+
+# Select required columns
+selected_cols <- c("protein_Id", "diff", "FDR", "p.value", "FastaHeader")
+
+# Create new columns with prefixes
+merged_df$diff_C1 <- merged_df$diff.x
+merged_df$diff_C2 <- merged_df$diff.y
+merged_df$diff_C3 <- merged_df$diff
+
+merged_df$FDR_C1 <- merged_df$FDR.x
+merged_df$FDR_C2 <- merged_df$FDR.y
+merged_df$FDR_C3 <- merged_df$FDR
+
+merged_df$p.value_C1 <- merged_df$p.value.x
+merged_df$p.value_C2 <- merged_df$p.value.y
+merged_df$p.value_C3 <- merged_df$p.value
+
+# Keep only the selected columns in the final dataframe
+final_df <- merged_df[, c("protein_Id", "FastaHeader",
+                           "diff_C1", "diff_C2", "diff_C3", 
+                           "FDR_C1", "FDR_C2", "FDR_C3", 
+                           "p.value_C1", "p.value_C2", "p.value_C3")]
+
+# Calculate average and standard deviation for diff columns (C2 and C3)
+final_df$diff_mean_C2_3 <- rowMeans(final_df[, c("diff_C2", "diff_C3")], na.rm = TRUE)
+final_df$diff_sd_C2_3 <- apply(final_df[, c("diff_C2", "diff_C3")], 1, sd, na.rm = TRUE)
+
+# Calculate average and standard deviation for FDR columns (C2 and C3)
+final_df$FDR_mean_C2_3 <- rowMeans(final_df[, c("FDR_C2", "FDR_C3")], na.rm = TRUE)
+final_df$FDR_sd_C2_3 <- apply(final_df[, c("FDR_C2", "FDR_C3")], 1, sd, na.rm = TRUE)
+
+# Calculate average and standard deviation for p.value columns (C2 and C3)
+final_df$p.value_mean_C2_3 <- rowMeans(final_df[, c("p.value_C2", "p.value_C3")], na.rm = TRUE)
+final_df$p.value_sd_C2_3 <- apply(final_df[, c("p.value_C2", "p.value_C3")], 1, sd, na.rm = TRUE)
+
+
+# Calculate average and standard deviation for diff columns
+final_df$diff_mean_C1_2_3 <- rowMeans(final_df[, c("diff_C1", "diff_C2", "diff_C3")], na.rm = TRUE)
+final_df$diff_sd_C1_2_3 <- apply(final_df[, c("diff_C1", "diff_C2", "diff_C3")], 1, sd, na.rm = TRUE)
+
+# Calculate average and standard deviation for FDR columns
+final_df$FDR_mean_C1_2_3 <- rowMeans(final_df[, c("FDR_C1", "FDR_C2", "FDR_C3")], na.rm = TRUE)
+final_df$FDR_sd_C1_2_3 <- apply(final_df[, c("FDR_C1", "FDR_C2", "FDR_C3")], 1, sd, na.rm = TRUE)
+
+# Calculate average and standard deviation for p.value columns
+final_df$p.value_mean_C1_2_3 <- rowMeans(final_df[, c("p.value_C1", "p.value_C2", "p.value_C3")], na.rm = TRUE)
+final_df$p.value_sd_C1_2_3 <- apply(final_df[, c("p.value_C1", "p.value_C2", "p.value_C3")], 1, sd, na.rm = TRUE)
+
+
+```
+
+```{r}
+write.xlsx(final_df, "amnion_hole_vs_controls.xlsx", rowNames = FALSE)
+```
+
+
+
+## Chorion Hole vs Controls
+
+```{r}
+#data <- lfqpro$data
+#lfqpro_subset <- lfqpro$get_copy()
+#subset_data <- subset(data, TissueType == "Amnion" & (Location == "Control3" | Location == "Hole"))
+#lfqpro_subset$data <- subset_data
+
+data <- lfqdata$data
+lfqdata_subset <- lfqdata$get_copy()
+#subset_data <- subset(data, TissueType == "Amnion" & (Location == "Control2" | Location == "Hole"))
+subset_data <- subset(data, TissueType == "Chorion")
+lfqdata_subset$data <- subset_data
+```
+
+```{r}
+lt <- lfqdata_subset$get_Transformer()
+transformed_subset <- lt$log2()$robscale()$lfq
+transformed_subset$rename_response("log_peptide_abundance")
+agr <- transformed_subset$get_Aggregator()
+lfqpro_subset <-agr$medpolish()
+lfqpro_subset$rename_response("normalized_protein_abundance")
+```
+
+```{r}
+## Plot change after normalization etc
+lfqplotter <- lfqdata_subset$get_Plotter()
+panelA <- lfqplotter$intensity_distribution_density(legend = FALSE) + ggplot2::labs(tag = "A") +
+  ggplot2::ggtitle("Raw peptide intensity")
+lfqplotter <- transformed_subset$get_Plotter()
+panelB <- lfqplotter$intensity_distribution_density(legend = FALSE) + ggplot2::labs(tag = "B") +
+  ggplot2::ggtitle("Normalized peptide intensity (robscale)")
+lfqplotter <- lfqpro_subset$get_Plotter()
+panelC <- lfqplotter$intensity_distribution_density(legend = FALSE) + ggplot2::labs(tag = "C") +
+  ggplot2::ggtitle("Estimated protein intensity (medpolish)")
+ggpubr::ggarrange(panelA, panelB, panelC)
+```
+
+```{r, eval=TRUE}
+knitr::kable(lfqpro_subset$factors(), caption = "LC-MS samples annotation table. The content of the sampleName column is used as a short form to plot labels. The group to which a sample is assigned to is shown in the column group.")
+```
+
+```{r , fig.cap="Number of identified proteins across samples.", fig.with=10, fig.height=7}
+sum <- lfqpro_subset$get_Summariser()
+sum$plot_hierarchy_counts_sample()
+
+```
+
+```{r }
+res <- lfqpro_subset$to_wide(as.matrix = TRUE)$data
+res[!is.na(res)] <- 0
+res[is.na(res)] <- 1
+allrows <- nrow(res)
+res <- res[apply(res,1, sum) > 0, , drop = FALSE]
+allNas <- nrow(res)
+```
+
+```{r }
+pl <- lfqpro_subset$get_Plotter()
+nah <- pl$NA_heatmap()
+ggpubr::ggarrange(nah$gtable)
+
+```
+
+```{r}
+pl <- lfqpro_subset$get_Plotter()
+nah <- pl$heatmap_cor()
+ggpubr::ggarrange(nah$gtable)
+
+```
+
+```{r , fig.cap="(ref:vennProteins)"}
+pups <- prolfqua::UpSet_interaction_missing_stats(lfqpro_subset$data, lfqpro_subset$config, tr = 1)
+UpSetR::upset(pups$data, order.by = "freq", nsets = pups$nsets)
+
+```
+
+```{r, fig.cap = "(ref:pca)" , fig.width=7, fig.height=7 }
+lfqpro_subset$get_Plotter()$pca_plotly()
+```
+
+```{r}
+lmodel <- paste(lfqpro_subset$response()," ~ Location + Donor")
+modelFunction <- prolfqua::strategy_lm(lmodel, model_name = "lm")
+models <- prolfqua::build_model(lfqpro_subset, modelFunction)
+```
+
+```{r}
+models$anova_histogram()$plot
+```
+
+
+### Chorion Hole vs Control 1
+```{r}
+contrasts <- c(
+  "Chorion_Hole_vs_Chorion_C1" = "LocationHole - LocationControl1"
+)
+contr <- prolfqua::Contrasts$new(models, contrasts, modelName ="Linear_Model")
+```
+
+```{r}
+con1 <- prolfqua::ContrastsMissing$new(lfqpro, contrasts, modelName = "Imputed_Mean")
+contrasts <- prolfqua::merge_contrasts_results(prefer= contr, add = con1)
+prolfqua::ContrastsModerated$undebug("get_contrasts")
+contrasts <- contrasts$merged |> prolfqua::ContrastsModerated$new() 
+```
+
+```{r , fig.cap="Differential expression analysis results of all proteins."}
+datax <- contrasts$get_contrasts()
+
+corresponding_names_list <- peptide$fasta.header[match(datax$protein_Id, peptide$Protein.Group)]
+datax$FastaHeader <- corresponding_names_list
+corresponding_names_list <- peptide$fasta.id[match(datax$protein_Id, peptide$Protein.Group)]
+datax$Fasta_ID <- corresponding_names_list
+
+
+bb <- datax |> dplyr::select(
+  all_of(c("protein_Id",
+           "contrast",
+           "modelName",
+           "diff",
+           "FDR" ,
+           "p.value",
+           "FastaHeader")))
+bb <- crosstalk::SharedData$new(bb, ~protein_Id, group = "BB")
+
+DT::datatable(bb, filter = "bottom",
+  extensions = "Scroller",
+  style = "auto",
+  class = "compact",
+  options = list(deferRender = TRUE,
+                 scrollY = 300,
+                 scrollX = 400,
+                 scroller = TRUE) ) |>
+  DT::formatRound(columns = c('FDR', 'diff'), digits = 3)
+
+df_H_C1 <- bb$data()
+
+```
+
+```{r , fig.cap = "(ref:volcanoplot)", fig.width=9, fig.height=7, include = TRUE, eval = TRUE}
+
+FDR_threshold <- 0.1
+Diffthreshold <- 1
+
+palette <- c("black","orange")
+palette <- setNames(palette, c("Linear_Model_moderated", "Imputed_Mean_moderated"))  
+xd <- prolfqua::volcano_plotly( 
+  datax ,
+  proteinID = "protein_Id",
+  effect = "diff",
+  significance = "FDR",
+  contrast = "contrast",
+  color = "modelName",
+  palette = palette,
+  xintercept =  c(-Diffthreshold ,Diffthreshold),
+  yintercept = FDR_threshold,
+  title_size = 20,
+  group = "BB")
+
+xd <- lapply(xd, plotly::highlight , off = "plotly_doubleclick")
+nrow <- ceiling(length(xd) / 4)
+plotly::subplot(xd, shareX = TRUE, shareY = TRUE, nrows = nrow)
+
+```
+
+### Chorion Hole vs Control 2
+```{r}
+contrasts <- c(
+  "Chorion_Hole_vs_Chorion_C2" = "LocationHole - LocationControl2"
+)
+contr <- prolfqua::Contrasts$new(models, contrasts, modelName ="Linear_Model")
+```
+
+```{r}
+con1 <- prolfqua::ContrastsMissing$new(lfqpro, contrasts, modelName = "Imputed_Mean")
+contrasts <- prolfqua::merge_contrasts_results(prefer= contr, add = con1)
+prolfqua::ContrastsModerated$undebug("get_contrasts")
+contrasts <- contrasts$merged |> prolfqua::ContrastsModerated$new() 
+```
+
+```{r, fig.cap="Differential expression analysis results of all proteins."}
+datax <- contrasts$get_contrasts()
+
+corresponding_names_list <- peptide$fasta.header[match(datax$protein_Id, peptide$Protein.Group)]
+datax$FastaHeader <- corresponding_names_list
+corresponding_names_list <- peptide$fasta.id[match(datax$protein_Id, peptide$Protein.Group)]
+datax$Fasta_ID <- corresponding_names_list
+
+
+bb <- datax |> dplyr::select(
+  all_of(c("protein_Id",
+           "contrast",
+           "modelName",
+           "diff",
+           "FDR" ,
+           "p.value",
+           "FastaHeader")))
+bb <- crosstalk::SharedData$new(bb, ~protein_Id, group = "BB")
+
+DT::datatable(bb, filter = "bottom",
+  extensions = "Scroller",
+  style = "auto",
+  class = "compact",
+  options = list(deferRender = TRUE,
+                 scrollY = 300,
+                 scrollX = 400,
+                 scroller = TRUE) ) |>
+  DT::formatRound(columns = c('FDR', 'diff'), digits = 3)
+
+df_H_C2 <- bb$data()
+```
+
+```{r , fig.cap = "(ref:volcanoplot)", fig.width=9, fig.height=7, include = TRUE, eval = TRUE}
+
+FDR_threshold <- 0.1
+Diffthreshold <- 1
+
+palette <- c("black","orange")
+palette <- setNames(palette, c("Linear_Model_moderated", "Imputed_Mean_moderated"))  
+xd <- prolfqua::volcano_plotly( 
+  datax ,
+  proteinID = "protein_Id",
+  effect = "diff",
+  significance = "FDR",
+  contrast = "contrast",
+  color = "modelName",
+  palette = palette,
+  xintercept =  c(-Diffthreshold ,Diffthreshold),
+  yintercept = FDR_threshold,
+  title_size = 20,
+  group = "BB")
+
+xd <- lapply(xd, plotly::highlight , off = "plotly_doubleclick")
+nrow <- ceiling(length(xd) / 4)
+plotly::subplot(xd, shareX = TRUE, shareY = TRUE, nrows = nrow)
+
+```
+### Chorion Hole vs Control 3
+```{r}
+contrasts <- c(
+  "Chorion_Hole_vs_Chorion_C3" = "LocationHole - LocationControl3"
+)
+contr <- prolfqua::Contrasts$new(models, contrasts, modelName ="Linear_Model")
+```
+
+```{r}
+con1 <- prolfqua::ContrastsMissing$new(lfqpro, contrasts, modelName = "Imputed_Mean")
+contrasts <- prolfqua::merge_contrasts_results(prefer= contr, add = con1)
+prolfqua::ContrastsModerated$undebug("get_contrasts")
+contrasts <- contrasts$merged |> prolfqua::ContrastsModerated$new() 
+```
+
+```{r, fig.cap="Differential expression analysis results of all proteins."}
+datax <- contrasts$get_contrasts()
+
+corresponding_names_list <- peptide$fasta.header[match(datax$protein_Id, peptide$Protein.Group)]
+datax$FastaHeader <- corresponding_names_list
+corresponding_names_list <- peptide$fasta.id[match(datax$protein_Id, peptide$Protein.Group)]
+datax$Fasta_ID <- corresponding_names_list
+
+
+bb <- datax |> dplyr::select(
+  all_of(c("protein_Id",
+           "contrast",
+           "modelName",
+           "diff",
+           "FDR" ,
+           "p.value",
+           "FastaHeader")))
+bb <- crosstalk::SharedData$new(bb, ~protein_Id, group = "BB")
+
+DT::datatable(bb, filter = "bottom",
+  extensions = "Scroller",
+  style = "auto",
+  class = "compact",
+  options = list(deferRender = TRUE,
+                 scrollY = 300,
+                 scrollX = 400,
+                 scroller = TRUE) ) |>
+  DT::formatRound(columns = c('FDR', 'diff'), digits = 3)
+
+df_H_C3 <- bb$data()
+
+```
+
+```{r, fig.cap = "(ref:volcanoplot)", fig.width=9, fig.height=7, include = TRUE, eval = TRUE}
+
+FDR_threshold <- 0.1
+Diffthreshold <- 1
+
+palette <- c("black","orange")
+palette <- setNames(palette, c("Linear_Model_moderated", "Imputed_Mean_moderated"))  
+xd <- prolfqua::volcano_plotly( 
+  datax ,
+  proteinID = "protein_Id",
+  effect = "diff",
+  significance = "FDR",
+  contrast = "contrast",
+  color = "modelName",
+  palette = palette,
+  xintercept =  c(-Diffthreshold ,Diffthreshold),
+  yintercept = FDR_threshold,
+  title_size = 20,
+  group = "BB")
+
+xd <- lapply(xd, plotly::highlight , off = "plotly_doubleclick")
+nrow <- ceiling(length(xd) / 4)
+plotly::subplot(xd, shareX = TRUE, shareY = TRUE, nrows = nrow)
+
+```
+
+### Chorion Hole vs Control 2+3
+
+```{r}
+data <- lfqdata$data
+lfqdata_subset23 <- lfqdata$get_copy()
+#subset_data <- subset(data, TissueType == "Amnion" & (Location == "Control2" | Location == "Hole"))
+subset_data <- subset(data, TissueType == "Chorion")
+subset_data$Location <- gsub("Control2", "Control_2_3", subset_data$Location)
+subset_data$Location <- gsub("Control3", "Control_2_3", subset_data$Location)
+lfqdata_subset23$data <- subset_data
+```
+
+```{r}
+lt <- lfqdata_subset23$get_Transformer()
+transformed_subset23 <- lt$log2()$robscale()$lfq
+transformed_subset23$rename_response("log_peptide_abundance")
+agr <- transformed_subset23$get_Aggregator()
+lfqpro_subset23 <-agr$medpolish()
+lfqpro_subset23$rename_response("normalized_protein_abundance")
+```
+
+```{r}
+lmodel <- paste(lfqpro_subset23$response()," ~ Location + Donor")
+modelFunction <- prolfqua::strategy_lm(lmodel, model_name = "lm")
+models <- prolfqua::build_model(lfqpro_subset23, modelFunction)
+```
+
+```{r}
+models$anova_histogram()$plot
+```
+
+
+```{r}
+contrasts <- c(
+  "Chorion_Hole_vs_Chorion_C2_and_C3" = "LocationHole - LocationControl_2_3"
+)
+contr <- prolfqua::Contrasts$new(models, contrasts, modelName ="Linear_Model")
+```
+
+```{r}
+con1 <- prolfqua::ContrastsMissing$new(lfqpro_subset23, contrasts, modelName = "Imputed_Mean")
+contrasts <- prolfqua::merge_contrasts_results(prefer= contr, add = con1)
+prolfqua::ContrastsModerated$undebug("get_contrasts")
+contrasts <- contrasts$merged |> prolfqua::ContrastsModerated$new() 
+```
+
+```{r , fig.cap="Differential expression analysis results of all proteins."}
+datax <- contrasts$get_contrasts()
+
+corresponding_names_list <- peptide$fasta.header[match(datax$protein_Id, peptide$Protein.Group)]
+datax$FastaHeader <- corresponding_names_list
+corresponding_names_list <- peptide$fasta.id[match(datax$protein_Id, peptide$Protein.Group)]
+datax$Fasta_ID <- corresponding_names_list
+
+
+bb <- datax |> dplyr::select(
+  all_of(c("protein_Id",
+           "contrast",
+           "modelName",
+           "diff",
+           "FDR" ,
+           "p.value",
+           "FastaHeader")))
+bb <- crosstalk::SharedData$new(bb, ~protein_Id, group = "BB")
+
+DT::datatable(bb, filter = "bottom",
+  extensions = "Scroller",
+  style = "auto",
+  class = "compact",
+  options = list(deferRender = TRUE,
+                 scrollY = 300,
+                 scrollX = 400,
+                 scroller = TRUE) ) |>
+  DT::formatRound(columns = c('FDR', 'diff'), digits = 3)
+
+df_H_C3_C2 <- bb$data()
+
+```
+
+```{r , fig.cap = "(ref:volcanoplot)", fig.width=9, fig.height=7, include = TRUE, eval = TRUE}
+
+FDR_threshold <- 0.1
+Diffthreshold <- 1
+
+palette <- c("black","orange")
+palette <- setNames(palette, c("Linear_Model_moderated", "Imputed_Mean_moderated"))  
+xd <- prolfqua::volcano_plotly( 
+  datax ,
+  proteinID = "protein_Id",
+  effect = "diff",
+  significance = "FDR",
+  contrast = "contrast",
+  color = "modelName",
+  palette = palette,
+  xintercept =  c(-Diffthreshold ,Diffthreshold),
+  yintercept = FDR_threshold,
+  title_size = 20,
+  group = "BB")
+
+xd <- lapply(xd, plotly::highlight , off = "plotly_doubleclick")
+nrow <- ceiling(length(xd) / 4)
+plotly::subplot(xd, shareX = TRUE, shareY = TRUE, nrows = nrow)
+
+```
+
+
+```{r}
+datax$gene_name <- sub(".+\\|(.+)_HUMAN", "\\1", datax$Fasta_ID)
+
+write.xlsx(datax, "chorion_hole_vs_c3_and_C2.xlsx", row.names = FALSE)
+# # Assuming 'datax' is the name of your DataFrame
+# sorted_datax <- datax[datax$diff > 1 & datax$p.value < 0.05, ]
+# 
+# # Sort the resulting DataFrame by the 'diff' column
+# sorted_datax <- sorted_datax[order(sorted_datax$diff), ]
+# 
+# write.xlsx(sorted_datax, "amnion_hole_vs_c3_filtered.xlsx", row.names = FALSE)
+```
+
+### Hole vs Control (all Controls summarized)
+
+```{r}
+# Assuming df_H_C1, df_H_C2, and df_H_C3 are your data frames
+
+# Merge data frames based on protein_Id
+merged_df <- merge(merge(df_H_C1, df_H_C2, by = "protein_Id", all = TRUE),
+                   df_H_C3, by = "protein_Id", all = TRUE)
+
+# Select required columns
+selected_cols <- c("protein_Id", "diff", "FDR", "p.value", "FastaHeader")
+
+# Create new columns with prefixes
+merged_df$diff_C1 <- merged_df$diff.x
+merged_df$diff_C2 <- merged_df$diff.y
+merged_df$diff_C3 <- merged_df$diff
+
+merged_df$FDR_C1 <- merged_df$FDR.x
+merged_df$FDR_C2 <- merged_df$FDR.y
+merged_df$FDR_C3 <- merged_df$FDR
+
+merged_df$p.value_C1 <- merged_df$p.value.x
+merged_df$p.value_C2 <- merged_df$p.value.y
+merged_df$p.value_C3 <- merged_df$p.value
+
+# Keep only the selected columns in the final dataframe
+final_df <- merged_df[, c("protein_Id", "FastaHeader",
+                           "diff_C1", "diff_C2", "diff_C3", 
+                           "FDR_C1", "FDR_C2", "FDR_C3", 
+                           "p.value_C1", "p.value_C2", "p.value_C3")]
+
+# Calculate average and standard deviation for diff columns (C2 and C3)
+final_df$diff_mean_C2_3 <- rowMeans(final_df[, c("diff_C2", "diff_C3")], na.rm = TRUE)
+final_df$diff_sd_C2_3 <- apply(final_df[, c("diff_C2", "diff_C3")], 1, sd, na.rm = TRUE)
+
+# Calculate average and standard deviation for FDR columns (C2 and C3)
+final_df$FDR_mean_C2_3 <- rowMeans(final_df[, c("FDR_C2", "FDR_C3")], na.rm = TRUE)
+final_df$FDR_sd_C2_3 <- apply(final_df[, c("FDR_C2", "FDR_C3")], 1, sd, na.rm = TRUE)
+
+# Calculate average and standard deviation for p.value columns (C2 and C3)
+final_df$p.value_mean_C2_3 <- rowMeans(final_df[, c("p.value_C2", "p.value_C3")], na.rm = TRUE)
+final_df$p.value_sd_C2_3 <- apply(final_df[, c("p.value_C2", "p.value_C3")], 1, sd, na.rm = TRUE)
+
+
+# Calculate average and standard deviation for diff columns
+final_df$diff_mean_C1_2_3 <- rowMeans(final_df[, c("diff_C1", "diff_C2", "diff_C3")], na.rm = TRUE)
+final_df$diff_sd_C1_2_3 <- apply(final_df[, c("diff_C1", "diff_C2", "diff_C3")], 1, sd, na.rm = TRUE)
+
+# Calculate average and standard deviation for FDR columns
+final_df$FDR_mean_C1_2_3 <- rowMeans(final_df[, c("FDR_C1", "FDR_C2", "FDR_C3")], na.rm = TRUE)
+final_df$FDR_sd_C1_2_3 <- apply(final_df[, c("FDR_C1", "FDR_C2", "FDR_C3")], 1, sd, na.rm = TRUE)
+
+# Calculate average and standard deviation for p.value columns
+final_df$p.value_mean_C1_2_3 <- rowMeans(final_df[, c("p.value_C1", "p.value_C2", "p.value_C3")], na.rm = TRUE)
+final_df$p.value_sd_C1_2_3 <- apply(final_df[, c("p.value_C1", "p.value_C2", "p.value_C3")], 1, sd, na.rm = TRUE)
+
+
+```
+
+```{r}
+write.xlsx(final_df, "chorion_hole_vs_controls.xlsx", rowNames = FALSE)
+```
+
